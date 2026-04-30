@@ -4,9 +4,9 @@ Custom Safe v1.5.0 module that lets any single owner of a 2-of-2 Safe trigger an
 emergency withdrawal from Aave V3, executed through a Mellow Subvault. Deposits
 into Aave (supply / approve / config) still require the full 2-of-2 threshold.
 
-This is a concrete instance of the architecture in
-[../P2P-Edge-cosigning-OPUS-6.md](../P2P-Edge-cosigning-OPUS-6.md): a tiny
-per-protocol withdrawal module rather than a Roles Modifier policy.
+This is a concrete instance of the architecture decision recorded in
+[docs/ADR.md](docs/ADR.md): a tiny per-protocol withdrawal module rather than
+a Roles Modifier policy.
 
 ## What is here
 
