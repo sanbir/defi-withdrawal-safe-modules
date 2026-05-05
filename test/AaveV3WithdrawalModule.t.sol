@@ -9,7 +9,8 @@ import {SafeProxyFactory} from "safe-contracts/proxies/SafeProxyFactory.sol";
 import {Enum} from "safe-contracts/libraries/Enum.sol";
 import {ISafe} from "safe-contracts/interfaces/ISafe.sol";
 
-import {AaveV3WithdrawalModule} from "../src/AaveV3WithdrawalModule.sol";
+import {AaveV3WithdrawalModule} from "../src/aave-v3/AaveV3WithdrawalModule.sol";
+import {BaseWithdrawalModule} from "../src/base/BaseWithdrawalModule.sol";
 import {IAaveV3Pool} from "../src/interfaces/IAaveV3Pool.sol";
 import {IMellowSubvault, IMellowVerifier} from "../src/interfaces/IMellowSubvault.sol";
 
@@ -77,7 +78,7 @@ interface IMellowShareManager {
 ///       WETH lands back in the Subvault. Edge does not sign.
 contract AaveV3WithdrawalModuleTest is Test {
     // ---- mainnet pinned addresses ----
-    uint256 constant FORK_BLOCK = 24985290;
+    uint256 constant FORK_BLOCK = 25025000;
 
     // primeETH++ vault stack (mainnet)
     address constant VAULT = 0xd41f177Ec448476d287635CD3AE21457F94c2307;
@@ -325,7 +326,7 @@ contract AaveV3WithdrawalModuleTest is Test {
         uint256 wethBefore = IERC20Min(WETH).balanceOf(SUBVAULT);
 
         vm.prank(P2P);
-        uint256 returned = module.withdrawFromAave(type(uint256).max);
+        uint256 returned = module.withdraw(type(uint256).max);
 
         uint256 wethAfter = IERC20Min(WETH).balanceOf(SUBVAULT);
         uint256 awethAfter = IERC20Min(AWETH).balanceOf(SUBVAULT);
@@ -346,9 +347,9 @@ contract AaveV3WithdrawalModuleTest is Test {
 
     function test_RevertWhen_NonOwnerCallsModule() public {
         _setupRolesAndModule();
-        vm.expectRevert(abi.encodeWithSelector(AaveV3WithdrawalModule.NotSafeOwner.selector, user));
+        vm.expectRevert(abi.encodeWithSelector(BaseWithdrawalModule.NotSafeOwner.selector, user));
         vm.prank(user);
-        module.withdrawFromAave(1 ether);
+        module.withdraw(1 ether);
     }
 
     function test_RevertWhen_VerifierDoesNotWhitelistWithdraw() public {
@@ -365,16 +366,16 @@ contract AaveV3WithdrawalModuleTest is Test {
             "enableModule"
         );
 
-        vm.expectRevert(AaveV3WithdrawalModule.WithdrawalNotAllowedByVerifier.selector);
+        vm.expectRevert(BaseWithdrawalModule.WithdrawalNotAllowedByVerifier.selector);
         vm.prank(P2P);
-        module.withdrawFromAave(1 ether);
+        module.withdraw(1 ether);
     }
 
     function test_RevertWhen_ZeroAmount() public {
         _setupRolesAndModule();
-        vm.expectRevert(AaveV3WithdrawalModule.ZeroAmount.selector);
+        vm.expectRevert(BaseWithdrawalModule.ZeroAmount.selector);
         vm.prank(P2P);
-        module.withdrawFromAave(0);
+        module.withdraw(0);
     }
 
     function test_ImmutablesWiredCorrectly() public view {
@@ -382,7 +383,7 @@ contract AaveV3WithdrawalModuleTest is Test {
         assertEq(module.subvault(), SUBVAULT);
         assertEq(module.pool(), AAVE_V3_POOL);
         assertEq(module.asset(), WETH);
-        assertEq(module.aaveWithdrawSelector(), IAaveV3Pool.withdraw.selector);
+        assertEq(module.innerSelector(), IAaveV3Pool.withdraw.selector);
     }
 
     // ============================================================================

@@ -3,6 +3,10 @@ out/
 cache/
 broadcast/
 
+# Trace dumps from `forge test -vvvvv > ...` (regenerable)
+test_logs/
+*.output.txt
+
 # Local environment
 .env
 .env.*

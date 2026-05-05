@@ -1,133 +1,148 @@
 # defi-withdrawal-safe-modules
 
-Custom Safe v1.5.0 module that lets any single owner of a 2-of-2 Safe trigger an
-emergency withdrawal from Aave V3, executed through a Mellow Subvault. Deposits
-into Aave (supply / approve / config) still require the full 2-of-2 threshold.
+Custom Safe v1.5.0 modules that let any single owner of a 2-of-2 Safe trigger
+an emergency withdrawal from a yield protocol back into a Mellow Subvault.
+Deposits, approvals, and configuration still require the full 2-of-2 threshold.
 
-This is a concrete instance of the architecture decision recorded in
-[docs/ADR.md](docs/ADR.md): a tiny per-protocol withdrawal module rather than
-a Roles Modifier policy.
+The repository covers the full
+[P2P Low-Risk Blue-Chip Rebalancer](../P2P-Low-Risk-Blue-Chip-Rebalancer/)
+universe — 15 routes across 6 protocols.
 
-## What is here
+The architecture decision (per-protocol custom Safe modules over Zodiac Roles)
+is recorded in [docs/ADR.md](docs/ADR.md). The implementation map and route
+table live in [docs/IMPLEMENTATION_PLAN.md](docs/IMPLEMENTATION_PLAN.md).
+
+## Module catalog
 
 ```
 src/
-  AaveV3WithdrawalModule.sol         the module — ~140 LOC, immutable, no admin
-  interfaces/IAaveV3Pool.sol
-  interfaces/IMellowSubvault.sol     IMellowSubvault + IMellowVerifier (subset)
-
-test/
-  AaveV3WithdrawalModule.t.sol       end-to-end fork test against the live
-                                     primeETH++ Mellow vault on mainnet
-lib/
-  forge-std
-  openzeppelin-contracts             v5.4.0
-  safe-contracts -> ../../../safe/safe-smart-account-v1.5.0   (symlink)
+├── base/
+│   ├── BaseWithdrawalModule.sol            (abstract)
+│   └── Erc4626WithdrawalModule.sol         (concrete — used by 5 protocols)
+├── interfaces/
+│   ├── IAaveV3Pool.sol
+│   ├── IComet.sol
+│   ├── IERC4626Min.sol
+│   └── IMellowSubvault.sol                 (Subvault.call + Verifier whitelist)
+├── aave-v3/
+│   └── AaveV3WithdrawalModule.sol          (aave-v3:USDC + WETH variant)
+├── sparklend/
+│   └── SparklendWithdrawalModule.sol       (sparklend:USDS, sparklend:USDT, spark-savings:USDT)
+├── compound-v3/
+│   └── CompoundV3WithdrawalModule.sol      (cUSDCv3, cUSDTv3)
+├── sky/
+│   ├── SkySavingsUsdsWithdrawalModule.sol  (sUSDS)
+│   └── SkyDsrWithdrawalModule.sol          (sDAI)
+├── spark/
+│   └── SparkSavingsWithdrawalModule.sol    (sUSDC ERC-4626 vault)
+├── fluid/
+│   └── FluidLendWithdrawalModule.sol       (fUSDC, fUSDT)
+└── morpho/
+    └── MorphoVaultWithdrawalModule.sol     (Steakhouse + Gauntlet MetaMorpho vaults)
 ```
 
-The Safe v1.5.0 contracts are pulled in via remapping from a sibling repo so the
-test can compile a real Safe singleton + SafeProxyFactory locally and use the
-mainnet-deployed singleton at `0x41675C099F32341bf84BFc5382aF534df5C7461a` as
-delegatecall target.
+Three concrete shapes:
 
-## Module design
+| Shape | Inner call (receiver pinned to Subvault) | Used by |
+|---|---|---|
+| Aave V3 / Sparklend | `Pool.withdraw(asset, amount, subvault)` | Aave V3, Sparklend, Spark Savings USDT |
+| Compound V3 Comet | `Comet.withdrawTo(subvault, asset, amount)` | Compound V3 |
+| ERC-4626 redeem | `vault.redeem(shares, subvault, subvault)` | Sky, Spark Savings USDC, Fluid, Morpho |
 
-`AaveV3WithdrawalModule` is bound at construction to one Safe, one Subvault, one
-Aave V3 Pool, and one underlying asset. It exposes a single mutable function:
+## Common module guarantees
 
-```solidity
-function withdrawFromAave(uint256 amount) external returns (uint256 withdrawnAmount);
-```
+Every module — regardless of protocol shape — enforces these on-chain invariants:
 
-The function:
-
-1. Reverts unless `msg.sender` is a current Safe owner (read live from the Safe).
-2. Builds the Aave call exactly: `pool.withdraw(asset, amount, subvault)` —
-   the receiver is hardcoded to the Subvault. The Safe cannot drain to itself.
-3. Sanity-checks that the Mellow Verifier whitelists `(safe, pool, withdraw.selector)`
-   under ONCHAIN_COMPACT.
-4. Wraps the call in `Subvault.call(pool, 0, innerData, ONCHAIN_COMPACT_payload)`.
-5. Calls `Safe.execTransactionFromModule(subvault, 0, outerData, Operation.Call)` —
-   bypasses the 2-of-2 threshold but only for this one call shape.
-6. Decodes Aave's returned `uint256` and emits `AaveWithdrawalExecuted`.
-
-Hardcoded invariants the module **cannot** violate:
-
-| property | value |
+| | |
 |---|---|
-| operation | `Call` (no `DelegateCall`) |
-| value     | `0` |
-| target    | the bound Subvault |
-| selector  | the bound Aave `withdraw(asset,amount,to)` |
-| receiver  | the bound Subvault (preserves Mellow accounting) |
-| any other call | impossible — there is no other entrypoint |
+| operation | `Call` only (no `DelegateCall`) |
+| value forwarded | `0` |
+| target of `Subvault.call` | the bound `target` (pool / vault / Comet) |
+| inner `receiver` / `to` | the bound Subvault — proceeds CANNOT be redirected |
+| caller | a current Safe owner (live `isOwner()` read) |
+| withdrawn amount measurement | `balanceOf(asset, subvault)` delta (ground truth) |
+| Verifier preflight | `isAllowedCall(safe, target, innerData)` — fails fast if missing |
 
-The Safe management surface (owners, threshold, modules, guards, fallback handler)
-is untouched and remains under 2-of-2 control.
+The Safe management surface (owners, threshold, modules, guards, fallback
+handler) is untouched and remains under 2-of-2 control.
 
-## Running the tests
+## Tests
 
-The tests fork mainnet against a recent block. By default they use a public RPC.
-For more reliable runs set your own:
+Each route has a fork test against the live mainnet contract. The full suite
+(20 tests, 15 routes) passes against Ethereum mainnet at fork block
+25025000 with no mocks of any kind. Real protocol events (`Supply`,
+`Withdraw`, `Deposit`, `Mint`, `Burn`, `Transfer`) are emitted into the trace.
 
 ```bash
-export MAINNET_RPC_URL=https://your-archive-rpc
-forge test -vv
+export MAINNET_RPC_URL=https://mainnet.infura.io/v3/<your-infura-id>
+forge test
 ```
 
-If your RPC is not archive, edit `FORK_BLOCK` in
-`test/AaveV3WithdrawalModule.t.sol` to a block within the RPC's state retention
-window (publicnode keeps roughly the last ~128 blocks of state).
+To inspect a single route's full trace:
 
-## What `test_FullFlow_DepositSupplyWithdraw` actually does
+```bash
+forge test --mt test_FullFlow_AaveV3Usdc -vvvvv > test_logs/AaveV3Usdc.txt
+```
 
-Walks through the production scenario, all on a real mainnet fork with no
-contract or call mocks of any kind:
+### Per-test scenarios
 
-1. Forks Ethereum mainnet at a fixed recent block.
-2. Deploys a 2-of-2 Safe v1.5.0 with `P2P` + `Edge` as owners (`SafeProxyFactory`
-   created locally; proxy delegatecalls the existing mainnet singleton).
-3. Deploys `AaveV3WithdrawalModule` for `(Safe, Subvault, AAVE V3 Pool, WETH)`.
-4. Pranks the live Vault admin to grant the Safe `CALLER_ROLE` and `ALLOW_CALL_ROLE`
-   on the Mellow Verifier.
-5. 2-of-2 Safe tx: enables `AaveV3WithdrawalModule`.
-6. 2-of-2 Safe tx: registers four ONCHAIN_COMPACT calls in the Verifier:
-   `(Safe, WETH9, deposit)`, `(Safe, WETH, approve)`, `(Safe, Pool, supply)`,
-   `(Safe, Pool, withdraw)`.
-7. A regular user deposits 10 ETH into the live deposit queue.
-8. Time skips past `depositInterval` and `oracle.timeout`. The (live) oracle role
-   submits a same-price report; the deposit settles, the user receives shares,
-   and the vault auto-pushes the 10 ETH to the (ETH-allowed) subvault via the
-   `RedirectingDepositHook`.
-9. **Edge submits, P2P approveHash** — `Subvault.call` to wrap subvault ETH into
-   WETH (`WETH9.deposit{value: 10e18}()`).
-10. **Edge submits, P2P approveHash** — `Subvault.call` to `WETH.approve(Pool, max)`.
-11. **Edge submits, P2P approveHash** — `Subvault.call` to
-    `Pool.supply(WETH, amount, subvault, 0)`. Subvault now holds aWETH.
-12. **P2P alone (1-of-2)** calls `module.withdrawFromAave(type(uint256).max)`.
-    WETH lands back in the Subvault. Edge does not sign anything in this step.
+Each `test_FullFlow_*`:
 
-Asserts at each phase verify state changes (subvault ETH/WETH/aWETH balances,
-Aave reserves) directly against the on-chain contracts.
+1. Forks Ethereum mainnet at block 25025000.
+2. Deploys a 2-of-2 Safe v1.5.0 (`P2P` + `Edge`) via a locally-instantiated
+   `SafeProxyFactory` against the canonical mainnet singleton at
+   `0x41675C099F32341bf84BFc5382aF534df5C7461a`.
+3. Pranks the live primeETH++ Mellow Vault admin to grant the Safe
+   `CALLER_ROLE` + `ALLOW_CALL_ROLE` on the Subvault Verifier.
+4. 2-of-2 Safe tx whitelists the route's required call shapes
+   (`asset.approve`, `protocol.supply` / `deposit`, `protocol.withdraw` /
+   `redeem`) under ONCHAIN_COMPACT.
+5. 2-of-2 Safe tx enables the per-route withdrawal module.
+6. Either (a) routes user ETH through the Mellow deposit queue and oracle
+   settlement (existing AaveV3 WETH e2e test) or (b) deals the underlying
+   asset directly to the Subvault.
+7. **Edge submits, P2P approveHash** — `Subvault.call` to approve the spender.
+8. **Edge submits, P2P approveHash** — `Subvault.call` to supply / deposit.
+9. **P2P alone (1-of-2)** — `module.withdraw(type(uint256).max)`.
+10. Asserts on real `balanceOf` deltas, share burn, and aToken/cToken zero state.
 
-The negative tests (`test_RevertWhen_*`) exercise the module's three failure
-modes — non-owner caller, missing verifier whitelist, zero amount.
+## Layout
+
+```
+defi-withdrawal-safe-modules/
+├── src/                  → modules + interfaces, organized per protocol
+├── test/                 → fork tests, organized per protocol
+├── docs/
+│   ├── ADR.md            → architecture decision: custom modules over Roles
+│   └── IMPLEMENTATION_PLAN.md
+├── test_logs/            → -vvvvv inspection output, one file per protocol
+├── foundry.toml
+├── remappings.txt
+└── lib/                  → forge-std, openzeppelin-contracts v5.4.0,
+                              safe-smart-account v1.5.0 (git submodules)
+```
 
 ## Sample run
 
 ```
-[PASS] test_FullFlow_DepositSupplyWithdraw() (gas: 1705214)
-Logs:
-  User shares minted: 9995743432903009480
-  Subvault ETH balance after deposit: 10101000000000000000
-  Subvault WETH balance after wrap: 10000000000000000000
-  Subvault aWETH balance after supply: 9999999999999999999
-  Subvault WETH balance after module withdrawal: 9999999999999999999
-  Subvault aWETH balance after module withdrawal: 0
+Ran 8 test suites in 2.44s (19.45s CPU time):
+  20 tests passed, 0 failed, 0 skipped (20 total tests)
 
-[PASS] test_ImmutablesWiredCorrectly() (gas: 11202)
-[PASS] test_RevertWhen_NonOwnerCallsModule() (gas: 435939)
-[PASS] test_RevertWhen_VerifierDoesNotWhitelistWithdraw() (gas: 222424)
-[PASS] test_RevertWhen_ZeroAmount() (gas: 432022)
-Suite result: ok. 5 passed; 0 failed; 0 skipped
+[PASS] test_FullFlow_DepositSupplyWithdraw  (Aave V3 + Mellow ETH deposit queue)
+[PASS] test_FullFlow_AaveV3Usdc
+[PASS] test_FullFlow_SparklendUsds
+[PASS] test_FullFlow_SparklendUsdt
+[PASS] test_FullFlow_SparkSavingsUsdt_isSparklend
+[PASS] test_FullFlow_CompoundV3Usdc
+[PASS] test_FullFlow_CompoundV3Usdt
+[PASS] test_FullFlow_SkySavingsUsds
+[PASS] test_FullFlow_SkyDsrDai
+[PASS] test_FullFlow_SparkSavingsUsdc
+[PASS] test_FullFlow_FluidLendUsdc
+[PASS] test_FullFlow_FluidLendUsdt
+[PASS] test_FullFlow_SteakhouseUsdc
+[PASS] test_FullFlow_SteakhouseUsdt
+[PASS] test_FullFlow_GauntletUsdcPrime
+[PASS] test_FullFlow_GauntletUsdcCore
++ 4 negative tests (zero-amount, non-owner, missing whitelist, immutables)
 ```

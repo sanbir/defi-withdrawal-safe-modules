@@ -305,12 +305,82 @@ anti-sprawl rule (option 2 above) once enabled-module count grows past ~10.
 
 ## Implementation reference
 
-[`src/AaveV3WithdrawalModule.sol`](../src/AaveV3WithdrawalModule.sol) is the
-reference implementation. End-to-end fork test:
-[`test/AaveV3WithdrawalModule.t.sol`](../test/AaveV3WithdrawalModule.t.sol).
+The repository now ships modules for the full P2P Low-Risk Blue-Chip Rebalancer
+universe (15 routes, 6 protocols). All concrete modules extend a single audit
+target — [`src/base/BaseWithdrawalModule.sol`](../src/base/BaseWithdrawalModule.sol)
+— which encapsulates the Safe + Mellow Verifier + `Subvault.call` wiring. Three
+concrete shapes derive from it; per-protocol named subclasses are thin wrappers
+for audit / runbook clarity.
 
-Future modules in this repo will share an audited `WithdrawModuleBase` once a
-second protocol is added.
+```
+src/
+├── base/
+│   ├── BaseWithdrawalModule.sol       — abstract: Safe + Verifier + execTransactionFromModule wiring
+│   └── Erc4626WithdrawalModule.sol    — concrete: ERC4626.redeem(shares, subvault, subvault)
+├── aave-v3/
+│   └── AaveV3WithdrawalModule.sol     — concrete: Pool.withdraw(asset, amount, subvault)
+├── sparklend/
+│   └── SparklendWithdrawalModule.sol  — extends AaveV3WithdrawalModule (Aave V3 ABI fork)
+├── compound-v3/
+│   └── CompoundV3WithdrawalModule.sol — concrete: Comet.withdrawTo(subvault, asset, amount)
+├── sky/
+│   ├── SkySavingsUsdsWithdrawalModule.sol — extends Erc4626 (sUSDS)
+│   └── SkyDsrWithdrawalModule.sol         — extends Erc4626 (sDAI)
+├── spark/
+│   └── SparkSavingsWithdrawalModule.sol   — extends Erc4626 (sUSDC)
+├── fluid/
+│   └── FluidLendWithdrawalModule.sol      — extends Erc4626 (fUSDC, fUSDT)
+└── morpho/
+    └── MorphoVaultWithdrawalModule.sol    — extends Erc4626 (steak/gauntlet vaults)
+```
+
+### Route → module mapping (verified mainnet addresses)
+
+| Rebalancer route | Vault / Pool address | Module |
+|---|---|---|
+| sky-savings:USDS | sUSDS = `0xa3931d71877C0E7a3148CB7Eb4463524FEc27fbD` | `SkySavingsUsdsWithdrawalModule` |
+| sky-dsr:DAI | sDAI = `0x83F20F44975D03b1b09e64809B757c47f942BEeA` | `SkyDsrWithdrawalModule` |
+| spark-savings:USDC | sUSDC = `0xBc65ad17c5C0a2A4D159fa5a503f4992c7B545FE` | `SparkSavingsWithdrawalModule` |
+| spark-savings:USDT | spUSDT (Sparklend AToken) = `0xe7dF13b8e3d6740fe17CBE928C7334243d86c92f` | `SparklendWithdrawalModule` (asset = USDT) |
+| sparklend:USDS | Sparklend Pool = `0xC13e21B648A5Ee794902342038FF3aDAB66BE987` | `SparklendWithdrawalModule` (asset = USDS) |
+| sparklend:USDT | Sparklend Pool = `0xC13e21B648A5Ee794902342038FF3aDAB66BE987` | `SparklendWithdrawalModule` (asset = USDT) |
+| fluid-lend:USDC | fUSDC = `0x9Fb7b4477576Fe5B32be4C1843aFB1e55F251B33` | `FluidLendWithdrawalModule` |
+| fluid-lend:USDT | fUSDT = `0x5C20B550819128074FD538Edf79791733ccEdd18` | `FluidLendWithdrawalModule` |
+| aave-v3:USDC | Aave V3 Pool = `0x87870Bca3F3fD6335C3F4ce8392D69350B4fA4E2` | `AaveV3WithdrawalModule` |
+| compound-v3:USDC | cUSDCv3 = `0xc3d688B66703497DAA19211EEdff47f25384cdc3` | `CompoundV3WithdrawalModule` |
+| compound-v3:USDT | cUSDTv3 = `0x3Afdc9BCA9213A35503b077a6072F3D0d5AB0840` | `CompoundV3WithdrawalModule` |
+| morpho-steakhouse:USDC | steakUSDC = `0xBEEF01735c132Ada46AA9aA4c54623cAA92A64CB` | `MorphoVaultWithdrawalModule` |
+| morpho-steakhouse:USDT | steakUSDT = `0xbEef047a543E45807105E51A8BBEFCc5950fcfBa` | `MorphoVaultWithdrawalModule` |
+| morpho-gauntlet:USDC | gtUSDC = `0xdd0f28e19C1780eb6396170735D45153D261490d` | `MorphoVaultWithdrawalModule` |
+| morpho-gauntlet-core | gtUSDCcore = `0x8eB67A509616cd6A7c1B3c8C21D48FF57df3d458` | `MorphoVaultWithdrawalModule` |
+
+### Three call shapes used
+
+| Shape | Inner call | Used by |
+|---|---|---|
+| Aave V3 / Sparklend | `Pool.withdraw(asset, amount, subvault)` returning `uint256` | Aave V3 USDC, Sparklend USDS / USDT, Spark Savings USDT |
+| Compound V3 Comet | `Comet.withdrawTo(subvault, asset, amount)` no return | cUSDCv3, cUSDTv3 |
+| ERC-4626 redeem | `vault.redeem(shares, subvault, subvault)` returning `uint256 assets` (shares = `balanceOf(subvault)` for max) | Sky / Spark Savings / Fluid / Morpho |
+
+The Compound V3 path uses `withdrawTo(...)` (not `withdraw(...)`) so the
+recipient is pinned in calldata. All ERC-4626 modules pass the Subvault as
+both `receiver` AND `owner` — the Subvault is the share holder and the
+underlying-recipient.
+
+### Per-route fork test status (block 25025000)
+
+All 15 routes covered by 20 passing forge tests under `test/`. Each test:
+- forks Ethereum mainnet at a fixed block,
+- deploys a 2-of-2 Safe v1.5.0 with P2P + Edge as owners,
+- grants the Safe `CALLER_ROLE` and `ALLOW_CALL_ROLE` on the live primeETH++ Mellow Subvault,
+- whitelists the curator's call shapes in the Verifier under ONCHAIN_COMPACT,
+- enables the route's withdrawal module on the Safe,
+- (where the asset isn't ETH) deals the asset directly to the Subvault,
+- runs the curator path (Edge submits, P2P approveHash) for `approve` + `supply` / `deposit`,
+- runs P2P-only `module.withdraw(type(uint256).max)` and asserts on real `balanceOf` deltas.
+
+No mocks are used. Real protocol events (`Mint`, `Burn`, `Supply`, `Withdraw`,
+`Deposit`) are emitted into the trace and verified.
 
 ---
 
